@@ -423,4 +423,31 @@ public class FsImageLoaderTest {
         assertThat(FsImageData.normalizePath("/test//foo")).isEqualTo("/test/foo");
         assertThat(FsImageData.normalizePath("/test//foo///bar///")).isEqualTo("/test/foo/bar");
     }
+
+    @Test
+    public void testComputeInodesIdxToIdCacheParallelMatchesSequential() {
+        var sequentialBuilder = new FsImageLoader.PrimitiveArrayINodesRepository.Builder();
+        var parallelBuilder = new FsImageLoader.PrimitiveArrayINodesRepository.ParallelBuilder();
+
+        int[] sizes = {0, 16, FsImageLoader.PrimitiveArrayINodesRepository.ParallelBuilder.PARALLEL_CACHE_THRESHOLD - 1,
+                FsImageLoader.PrimitiveArrayINodesRepository.ParallelBuilder.PARALLEL_CACHE_THRESHOLD,
+                FsImageLoader.PrimitiveArrayINodesRepository.ParallelBuilder.PARALLEL_CACHE_THRESHOLD + 123};
+        for (int size : sizes) {
+            byte[][] inodes = new byte[size][];
+            long[] expected = new long[size];
+            for (int i = 0; i < size; i++) {
+                long id = 16385L + i;
+                expected[i] = id;
+                inodes[i] = FsImageProto.INodeSection.INode.newBuilder()
+                        .setType(FsImageProto.INodeSection.INode.Type.FILE)
+                        .setId(id)
+                        .build()
+                        .toByteArray();
+            }
+            long[] seqCache = sequentialBuilder.computeInodesIdxToIdCache(inodes);
+            long[] parCache = parallelBuilder.computeInodesIdxToIdCache(inodes);
+            assertThat(seqCache).containsExactly(expected);
+            assertThat(parCache).containsExactly(expected);
+        }
+    }
 }

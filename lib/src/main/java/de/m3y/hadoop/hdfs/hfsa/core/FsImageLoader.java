@@ -151,21 +151,36 @@ public class FsImageLoader {
                 long start = System.currentTimeMillis();
                 long[] cache = new long[buf.length];
                 // Compute inode idx to inode id cache
-                for (int i = 0; i < cache.length; i++) { // TODO: Parallel?
-                    cache[i] = extractNodeId(buf[i]);
-                }
+                populateInodesIdxToIdCache(buf, cache);
                 if (LOG.isDebugEnabled()) {
                     LOG.debug("Computed inodes idx to id cache[len={}] in {}ms",
                             cache.length, System.currentTimeMillis() - start);
                 }
                 return cache;
             }
+
+            protected void populateInodesIdxToIdCache(byte[][] buf, long[] cache) {
+                for (int i = 0; i < cache.length; i++) {
+                    cache[i] = extractNodeId(buf[i]);
+                }
+            }
         }
 
         static class ParallelBuilder extends Builder {
+            static final int PARALLEL_CACHE_THRESHOLD = 16_384;
+
             @Override
             protected void sortINodes(byte[][] inodes) {
                 Arrays.parallelSort(inodes, INODE_BYTES_COMPARATOR);
+            }
+
+            @Override
+            protected void populateInodesIdxToIdCache(byte[][] buf, long[] cache) {
+                if (cache.length >= PARALLEL_CACHE_THRESHOLD) {
+                    Arrays.parallelSetAll(cache, i -> extractNodeId(buf[i]));
+                } else {
+                    super.populateInodesIdxToIdCache(buf, cache);
+                }
             }
         }
 
