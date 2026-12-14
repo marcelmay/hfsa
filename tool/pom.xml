@@ -3,36 +3,29 @@
     <modelVersion>4.0.0</modelVersion>
 
     <artifactId>hfsa-tool</artifactId>
-    <version>1.4.1-SNAPSHOT</version>
-    <packaging>jar</packaging>
     <name>HFSA Tool</name>
     <parent>
         <groupId>de.m3y.hadoop.hdfs.hfsa</groupId>
         <artifactId>hfsa-parent</artifactId>
         <version>1.4.1-SNAPSHOT</version>
-        <relativePath>../pom.xml</relativePath>
     </parent>
 
     <dependencies>
         <dependency>
             <groupId>de.m3y.hadoop.hdfs.hfsa</groupId>
             <artifactId>hfsa-lib</artifactId>
-            <scope>compile</scope>
         </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-api</artifactId>
-            <scope>compile</scope>
         </dependency>
         <dependency>
             <groupId>org.slf4j</groupId>
             <artifactId>slf4j-reload4j</artifactId>
-            <scope>compile</scope>
         </dependency>
         <dependency>
             <groupId>info.picocli</groupId>
             <artifactId>picocli</artifactId>
-            <scope>compile</scope>
         </dependency>
         <dependency>
             <groupId>com.google.code.gson</groupId>
@@ -74,7 +67,6 @@
                             <id>hfsa-tool</id>
                         </program>
                     </programs>
-                    <extraJvmArguments>-server -XX:+UseG1GC</extraJvmArguments>
                     <repositoryLayout>flat</repositoryLayout>
                     <repositoryName>lib</repositoryName>
                     <projectArtifactFirstInClassPath>true</projectArtifactFirstInClassPath>

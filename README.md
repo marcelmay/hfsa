@@ -64,7 +64,7 @@ new FsVisitor.Builder()
   Note: Use hfsa lib version < 1.4 if you need JDK 8 support
 - Hadoop 2.x or 3.x fsimage  
   Note: hfsa lib version 1.2+ has Hadoop 3.x dependencies but still works for Hadoop 2.x fsimages
-- Maven 3.9.x (for building from source)
+- Maven 3.10.x (for building from source)
 
 ### Building
 
