@@ -1,6 +1,8 @@
 package de.m3y.hadoop.hdfs.hfsa.core;
 
 
+import java.io.ByteArrayInputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -14,6 +16,8 @@ import de.m3y.hadoop.hdfs.hfsa.util.FsUtil;
 import org.apache.hadoop.fs.permission.PermissionStatus;
 import org.apache.hadoop.hdfs.protocol.HdfsConstants;
 import org.apache.hadoop.hdfs.server.namenode.FsImageProto;
+import org.apache.hadoop.hdfs.server.namenode.INodeId;
+import org.apache.hadoop.thirdparty.protobuf.ByteString;
 import org.junit.Before;
 import org.junit.Test;
 import org.slf4j.Logger;
@@ -425,29 +429,154 @@ public class FsImageLoaderTest {
     }
 
     @Test
-    public void testComputeInodesIdxToIdCacheParallelMatchesSequential() {
-        var sequentialBuilder = new FsImageLoader.PrimitiveArrayINodesRepository.Builder();
-        var parallelBuilder = new FsImageLoader.PrimitiveArrayINodesRepository.ParallelBuilder();
+    public void testContiguousRepositoryEmpty() throws IOException {
+        FsImageProto.INodeSection section = FsImageProto.INodeSection.newBuilder()
+                .setNumInodes(0)
+                .build();
+        FsImageLoader.INodesRepository repo = new FsImageLoader.ContiguousINodesRepository.Builder()
+                .build(section, new ByteArrayInputStream(new byte[0]), 0);
+        assertThat(repo.getSize()).isZero();
+        assertThatExceptionOfType(IllegalArgumentException.class)
+                .isThrownBy(() -> repo.getInode(INodeId.ROOT_INODE_ID));
+    }
 
-        int[] sizes = {0, 16, FsImageLoader.PrimitiveArrayINodesRepository.ParallelBuilder.PARALLEL_CACHE_THRESHOLD - 1,
-                FsImageLoader.PrimitiveArrayINodesRepository.ParallelBuilder.PARALLEL_CACHE_THRESHOLD,
-                FsImageLoader.PrimitiveArrayINodesRepository.ParallelBuilder.PARALLEL_CACHE_THRESHOLD + 123};
+    @Test
+    public void testContiguousRepositoryUnsortedParallelMatchesSequential() throws IOException {
+        var sequentialBuilder = new FsImageLoader.ContiguousINodesRepository.Builder();
+        var parallelBuilder = new FsImageLoader.ContiguousINodesRepository.ParallelBuilder();
+
+        int[] sizes = {1, 16,
+                FsImageLoader.ContiguousINodesRepository.ParallelBuilder.PARALLEL_SORT_THRESHOLD - 1,
+                FsImageLoader.ContiguousINodesRepository.ParallelBuilder.PARALLEL_SORT_THRESHOLD,
+                FsImageLoader.ContiguousINodesRepository.ParallelBuilder.PARALLEL_SORT_THRESHOLD + 123};
         for (int size : sizes) {
-            byte[][] inodes = new byte[size][];
-            long[] expected = new long[size];
-            for (int i = 0; i < size; i++) {
-                long id = 16385L + i;
-                expected[i] = id;
-                inodes[i] = FsImageProto.INodeSection.INode.newBuilder()
-                        .setType(FsImageProto.INodeSection.INode.Type.FILE)
-                        .setId(id)
-                        .build()
-                        .toByteArray();
+            long[] ids = new long[size];
+            ids[0] = INodeId.ROOT_INODE_ID;
+            for (int i = 1; i < size; i++) {
+                ids[i] = INodeId.ROOT_INODE_ID + i;
             }
-            long[] seqCache = sequentialBuilder.computeInodesIdxToIdCache(inodes);
-            long[] parCache = parallelBuilder.computeInodesIdxToIdCache(inodes);
-            assertThat(seqCache).containsExactly(expected);
-            assertThat(parCache).containsExactly(expected);
+            // Shuffle IDs deterministically to exercise unsorted sorting path
+            Random random = new Random(42L + size);
+            for (int i = size - 1; i > 0; i--) {
+                int j = random.nextInt(i + 1);
+                long tmp = ids[i];
+                ids[i] = ids[j];
+                ids[j] = tmp;
+            }
+
+            ByteArrayOutputStream baos = new ByteArrayOutputStream(size * 24);
+            for (long id : ids) {
+                FsImageProto.INodeSection.INode.newBuilder()
+                        .setType(id == INodeId.ROOT_INODE_ID
+                                ? FsImageProto.INodeSection.INode.Type.DIRECTORY
+                                : FsImageProto.INodeSection.INode.Type.FILE)
+                        .setId(id)
+                        .setName(ByteString.copyFromUtf8("n" + id))
+                        .build()
+                        .writeDelimitedTo(baos);
+            }
+            byte[] data = baos.toByteArray();
+            FsImageProto.INodeSection section = FsImageProto.INodeSection.newBuilder()
+                    .setNumInodes(size)
+                    .build();
+
+            FsImageLoader.INodesRepository seqRepo = sequentialBuilder.build(
+                    section, new ByteArrayInputStream(data), data.length);
+            FsImageLoader.INodesRepository parRepo = parallelBuilder.build(
+                    section, new ByteArrayInputStream(data), data.length);
+
+            assertThat(seqRepo.getSize()).isEqualTo(size);
+            assertThat(parRepo.getSize()).isEqualTo(size);
+
+            // Spot-check root, boundaries, and strided samples
+            long[] checkIds = {INodeId.ROOT_INODE_ID, INodeId.ROOT_INODE_ID + size / 2, INodeId.ROOT_INODE_ID + size - 1};
+            for (long id : checkIds) {
+                assertThat(seqRepo.getInode(id).getName().toStringUtf8()).isEqualTo("n" + id);
+                assertThat(parRepo.getInode(id).getName().toStringUtf8()).isEqualTo("n" + id);
+            }
+            assertThatExceptionOfType(IllegalArgumentException.class)
+                    .isThrownBy(() -> seqRepo.getInode(INodeId.ROOT_INODE_ID + size + 999));
+            assertThatExceptionOfType(IllegalArgumentException.class)
+                    .isThrownBy(() -> parRepo.getInode(INodeId.ROOT_INODE_ID + size + 999));
         }
+    }
+
+    @Test
+    public void testContiguousRepositoryMultiSlabAndOversizedInode() throws IOException {
+        // Use tiny 128-byte slabs to force multiple slabs and an INode larger than maxSlabSize
+        var builder = new FsImageLoader.ContiguousINodesRepository.Builder(128);
+        String longName = "x".repeat(300);
+
+        List<FsImageProto.INodeSection.INode> expected = List.of(
+                FsImageProto.INodeSection.INode.newBuilder()
+                        .setType(FsImageProto.INodeSection.INode.Type.FILE)
+                        .setId(INodeId.ROOT_INODE_ID + 3)
+                        .setName(ByteString.copyFromUtf8("normal_3"))
+                        .build(),
+                FsImageProto.INodeSection.INode.newBuilder()
+                        .setType(FsImageProto.INodeSection.INode.Type.FILE)
+                        .setId(INodeId.ROOT_INODE_ID + 2)
+                        .setName(ByteString.copyFromUtf8(longName))
+                        .build(),
+                FsImageProto.INodeSection.INode.newBuilder()
+                        .setType(FsImageProto.INodeSection.INode.Type.DIRECTORY)
+                        .setId(INodeId.ROOT_INODE_ID)
+                        .setName(ByteString.EMPTY)
+                        .build(),
+                FsImageProto.INodeSection.INode.newBuilder()
+                        .setType(FsImageProto.INodeSection.INode.Type.FILE)
+                        .setId(INodeId.ROOT_INODE_ID + 1)
+                        .setName(ByteString.copyFromUtf8("a".repeat(90)))
+                        .build(),
+                FsImageProto.INodeSection.INode.newBuilder()
+                        .setType(FsImageProto.INodeSection.INode.Type.FILE)
+                        .setId(INodeId.ROOT_INODE_ID + 4)
+                        .setName(ByteString.copyFromUtf8("b".repeat(90)))
+                        .build()
+        );
+
+        ByteArrayOutputStream baos = new ByteArrayOutputStream();
+        for (FsImageProto.INodeSection.INode inode : expected) {
+            inode.writeDelimitedTo(baos);
+        }
+        byte[] data = baos.toByteArray();
+        FsImageProto.INodeSection section = FsImageProto.INodeSection.newBuilder()
+                .setNumInodes(expected.size())
+                .build();
+
+        FsImageLoader.ContiguousINodesRepository repo =
+                (FsImageLoader.ContiguousINodesRepository) builder.build(section, new ByteArrayInputStream(data), data.length);
+        assertThat(repo.getSize()).isEqualTo(expected.size());
+        assertThat(repo.getSlabCount()).isGreaterThan(2);
+
+        for (FsImageProto.INodeSection.INode inode : expected) {
+            assertThat(repo.getInode(inode.getId())).isEqualTo(inode);
+        }
+    }
+
+    @Test
+    public void testContiguousRepositoryOversizedLengthSentinel() throws IOException {
+        FsImageProto.INodeSection.INode root = FsImageProto.INodeSection.INode.newBuilder()
+                .setType(FsImageProto.INodeSection.INode.Type.DIRECTORY)
+                .setId(INodeId.ROOT_INODE_ID)
+                .setName(ByteString.EMPTY)
+                .build();
+        FsImageProto.INodeSection.INode file = FsImageProto.INodeSection.INode.newBuilder()
+                .setType(FsImageProto.INodeSection.INode.Type.FILE)
+                .setId(INodeId.ROOT_INODE_ID + 1)
+                .setName(ByteString.copyFromUtf8("sentinel_file"))
+                .build();
+
+        byte[] rootBytes = root.toByteArray();
+        byte[] fileBytes = file.toByteArray();
+        long[] ids = {INodeId.ROOT_INODE_ID, INodeId.ROOT_INODE_ID + 1};
+        long[] packed = {
+                FsImageLoader.ContiguousINodesRepository.packPosition(0, 0, rootBytes.length),
+                FsImageLoader.ContiguousINodesRepository.packPosition(
+                        1, 0, FsImageLoader.ContiguousINodesRepository.OVERSIZED_LENGTH_SENTINEL)
+        };
+        var repo = new FsImageLoader.ContiguousINodesRepository(new byte[][]{rootBytes, fileBytes}, ids, packed);
+        assertThat(repo.getInode(INodeId.ROOT_INODE_ID)).isEqualTo(root);
+        assertThat(repo.getInode(INodeId.ROOT_INODE_ID + 1)).isEqualTo(file);
     }
 }

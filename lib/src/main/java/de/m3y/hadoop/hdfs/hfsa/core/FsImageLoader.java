@@ -17,19 +17,21 @@
  */
 package de.m3y.hadoop.hdfs.hfsa.core;
 
+import java.io.EOFException;
 import java.io.FileInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.RandomAccessFile;
 import java.nio.channels.FileChannel;
+import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Comparator;
 import java.util.List;
 import java.util.stream.Collectors;
 
 import com.google.common.primitives.ImmutableLongArray;
 import it.unimi.dsi.fastutil.io.FastBufferedInputStream;
 import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
+import it.unimi.dsi.fastutil.longs.LongArrays;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.hdfs.server.namenode.FSImageFormatProtobuf.SectionName;
 import org.apache.hadoop.hdfs.server.namenode.FSImageUtil;
@@ -100,124 +102,223 @@ public class FsImageLoader {
     }
 
     /**
-     * Implementation of INode repository using an array of bytes.
+     * Implementation of INode repository using chunked contiguous byte slabs and primitive index arrays.
+     * <p>
+     * Storing raw protobuf INode payloads in contiguous 16 MiB slabs eliminates per-INode {@code byte[]}
+     * object headers and GC reference scanning while supporting FSImages larger than 2 GiB.
      */
-    static class PrimitiveArrayINodesRepository implements INodesRepository {
+    static class ContiguousINodesRepository implements INodesRepository {
         private static final Parser<INode> INODE_PARSER = INode.parser();
-        private static final Comparator<byte[]> INODE_BYTES_COMPARATOR =
-                Comparator.comparingLong(PrimitiveArrayINodesRepository::extractNodeId);
-        // byte representation of inodes, sorted by id
-        private final byte[][] inodes;
-        // inodesIdxToIdCache contains the INode ID, to avoid redundant parsing when using fromINodeId
-        private final long[] inodesIdxToIdCache;
+        static final int DEFAULT_MAX_SLAB_SIZE = 1 << 24; // 16 MiB
+        static final int MIN_SLAB_SIZE = 4 * 1024; // 4 KiB
+        static final int OFFSET_BITS = 24;
+        static final int LENGTH_BITS = 24;
+        static final int OFFSET_MASK = (1 << OFFSET_BITS) - 1;
+        static final int LENGTH_MASK = (1 << LENGTH_BITS) - 1;
+        static final int OVERSIZED_LENGTH_SENTINEL = LENGTH_MASK;
+        static final int MAX_SLABS = 1 << (64 - OFFSET_BITS - LENGTH_BITS); // 65,536 slabs (1 TiB)
+        private static final long ESTIMATED_BYTES_PER_INODE = 48L;
+
+        // Contiguous slabs holding raw protobuf INode payloads
+        private final byte[][] slabs;
+        // Sorted INode IDs for O(log N) binary search
+        private final long[] inodeIds;
+        // Packed (slabIdx:16 | offset:24 | length:24) aligned with inodeIds
+        private final long[] packedPositions;
         private final INode rootInode;
 
-        PrimitiveArrayINodesRepository(byte[][] buf, long[] inodeOffsets) throws InvalidProtocolBufferException {
-            inodes = buf;
-            this.inodesIdxToIdCache = inodeOffsets;
-            rootInode = INODE_PARSER.parseFrom(getInodeAsBytes(INodeId.ROOT_INODE_ID));
+        ContiguousINodesRepository(byte[][] slabs, long[] inodeIds, long[] packedPositions)
+                throws InvalidProtocolBufferException {
+            this.slabs = slabs;
+            this.inodeIds = inodeIds;
+            this.packedPositions = packedPositions;
+            int rootIdx = Arrays.binarySearch(inodeIds, INodeId.ROOT_INODE_ID);
+            this.rootInode = rootIdx >= 0 ? parseInodeAtIndex(rootIdx) : null;
+        }
+
+        static long packPosition(int slabIdx, int offset, int length) {
+            int encodedLength = length >= OVERSIZED_LENGTH_SENTINEL ? OVERSIZED_LENGTH_SENTINEL : length;
+            return ((long) slabIdx << (OFFSET_BITS + LENGTH_BITS))
+                    | ((long) offset << LENGTH_BITS)
+                    | (encodedLength & 0xFFFFFFL);
         }
 
         static class Builder implements INodesRepositoryBuilder {
+            private final int maxSlabSize;
+
+            Builder() {
+                this(DEFAULT_MAX_SLAB_SIZE);
+            }
+
+            Builder(int maxSlabSize) {
+                if (maxSlabSize <= 0 || maxSlabSize > DEFAULT_MAX_SLAB_SIZE) {
+                    throw new IllegalArgumentException(
+                            "maxSlabSize must be in (0, " + DEFAULT_MAX_SLAB_SIZE + "], got " + maxSlabSize);
+                }
+                this.maxSlabSize = maxSlabSize;
+            }
+
             @Override
             public INodesRepository build(FsImageProto.INodeSection s, InputStream in, long length) throws IOException {
                 long start = System.currentTimeMillis();
-                final byte[][] inodes = new byte[(int) s.getNumInodes()][];
-                // Check for overflow
+                // Check for overflow before allocating arrays
                 if (s.getNumInodes() > Integer.MAX_VALUE) {
                     throw new IOException("Number of inodes " + s.getNumInodes() + " exceeds Integer.MAX_VALUE");
                 }
                 int numInodes = (int) s.getNumInodes(); // Ok to downcast, checked above
+                if (numInodes == 0) {
+                    return new ContiguousINodesRepository(new byte[0][], new long[0], new long[0]);
+                }
+
+                long estimatedBytes = Math.max(length, numInodes * ESTIMATED_BYTES_PER_INODE);
+                int initialSlabSize = (int) Math.min(maxSlabSize, Math.max(MIN_SLAB_SIZE, estimatedBytes));
+                List<byte[]> slabList = new ArrayList<>();
+                byte[] curSlab = new byte[initialSlabSize];
+                slabList.add(curSlab);
+                int slabIdx = 0;
+                int pos = 0;
+
+                final long[] inodeIds = new long[numInodes];
+                final long[] packedPositions = new long[numInodes];
+                long prevId = Long.MIN_VALUE;
+                boolean sorted = true;
+
                 for (int i = 0; i < numInodes; ++i) {
-                    int size = CodedInputStream.readRawVarint32(in.read(), in);
-                    byte[] bytes = new byte[size];
-                    IOUtils.readFully(in, bytes, 0, size);
-                    inodes[i] = bytes;
+                    int firstByte = in.read();
+                    if (firstByte == -1) {
+                        throw new EOFException("Unexpected EOF while reading inode " + i + " of " + numInodes);
+                    }
+                    int size = CodedInputStream.readRawVarint32(firstByte, in);
+                    if (size >= OVERSIZED_LENGTH_SENTINEL || size > maxSlabSize) {
+                        // Oversized INode gets its own dedicated slab so no INode ever spans slabs
+                        if (pos == 0) {
+                            curSlab = new byte[size];
+                            slabList.set(slabIdx, curSlab);
+                        } else {
+                            slabIdx = allocateNewSlab(slabList, size);
+                            curSlab = slabList.get(slabIdx);
+                            pos = 0;
+                        }
+                        IOUtils.readFully(in, curSlab, 0, size);
+                        long id = extractNodeId(curSlab, 0);
+                        inodeIds[i] = id;
+                        packedPositions[i] = packPosition(slabIdx, 0, size);
+                        pos = size;
+                        if (id < prevId) {
+                            sorted = false;
+                        }
+                        prevId = id;
+                        continue;
+                    }
+
+                    if (pos + size > curSlab.length) {
+                        slabIdx = allocateNewSlab(slabList, maxSlabSize);
+                        curSlab = slabList.get(slabIdx);
+                        pos = 0;
+                    }
+                    IOUtils.readFully(in, curSlab, pos, size);
+                    long id = extractNodeId(curSlab, pos);
+                    inodeIds[i] = id;
+                    packedPositions[i] = packPosition(slabIdx, pos, size);
+                    if (id < prevId) {
+                        sorted = false;
+                    }
+                    prevId = id;
+                    pos += size;
                 }
-                LOG.debug("Loaded {} inodes [{}ms] of length {} bytes",
-                        numInodes, System.currentTimeMillis() - start, length);
-                start = System.currentTimeMillis();
-                sortINodes(inodes);
-                LOG.debug("Sorted {} inodes [{}ms]", inodes.length, System.currentTimeMillis() - start);
-                return new PrimitiveArrayINodesRepository(inodes, computeInodesIdxToIdCache(inodes));
+
+                // Trim final slab if unused tail is significant (>12.5% and >4 KiB)
+                if (curSlab.length - pos > Math.max(MIN_SLAB_SIZE, curSlab.length >>> 3)) {
+                    slabList.set(slabIdx, Arrays.copyOf(curSlab, pos));
+                }
+
+                LOG.debug("Loaded {} inodes into {} slab(s) [{}ms] of length {} bytes",
+                        numInodes, slabList.size(), System.currentTimeMillis() - start, length);
+
+                if (!sorted) {
+                    start = System.currentTimeMillis();
+                    sortInodes(inodeIds, packedPositions);
+                    LOG.debug("Sorted {} inodes [{}ms]", numInodes, System.currentTimeMillis() - start);
+                } else {
+                    LOG.debug("Skipped sorting {} already-sorted inodes", numInodes);
+                }
+
+                return new ContiguousINodesRepository(slabList.toArray(new byte[0][]), inodeIds, packedPositions);
             }
 
-            protected void sortINodes(byte[][] inodes) {
-                // TODO: Cache INodes?
-                Arrays.sort(inodes, INODE_BYTES_COMPARATOR);
+            private static int allocateNewSlab(List<byte[]> slabList, int size) throws IOException {
+                int nextIdx = slabList.size();
+                if (nextIdx >= MAX_SLABS) {
+                    throw new IOException("Number of inode slabs exceeds maximum supported " + MAX_SLABS);
+                }
+                slabList.add(new byte[size]);
+                return nextIdx;
             }
 
-            protected long[] computeInodesIdxToIdCache(byte[][] buf) {
-                long start = System.currentTimeMillis();
-                long[] cache = new long[buf.length];
-                // Compute inode idx to inode id cache
-                populateInodesIdxToIdCache(buf, cache);
-                if (LOG.isDebugEnabled()) {
-                    LOG.debug("Computed inodes idx to id cache[len={}] in {}ms",
-                            cache.length, System.currentTimeMillis() - start);
-                }
-                return cache;
-            }
-
-            protected void populateInodesIdxToIdCache(byte[][] buf, long[] cache) {
-                for (int i = 0; i < cache.length; i++) {
-                    cache[i] = extractNodeId(buf[i]);
-                }
+            protected void sortInodes(long[] inodeIds, long[] packedPositions) {
+                LongArrays.quickSort(inodeIds, packedPositions);
             }
         }
 
         static class ParallelBuilder extends Builder {
-            static final int PARALLEL_CACHE_THRESHOLD = 16_384;
+            static final int PARALLEL_SORT_THRESHOLD = 16_384;
 
-            @Override
-            protected void sortINodes(byte[][] inodes) {
-                Arrays.parallelSort(inodes, INODE_BYTES_COMPARATOR);
+            ParallelBuilder() {
+                super();
+            }
+
+            ParallelBuilder(int maxSlabSize) {
+                super(maxSlabSize);
             }
 
             @Override
-            protected void populateInodesIdxToIdCache(byte[][] buf, long[] cache) {
-                if (cache.length >= PARALLEL_CACHE_THRESHOLD) {
-                    Arrays.parallelSetAll(cache, i -> extractNodeId(buf[i]));
+            protected void sortInodes(long[] inodeIds, long[] packedPositions) {
+                if (inodeIds.length >= PARALLEL_SORT_THRESHOLD) {
+                    LongArrays.parallelQuickSort(inodeIds, packedPositions);
                 } else {
-                    super.populateInodesIdxToIdCache(buf, cache);
+                    super.sortInodes(inodeIds, packedPositions);
                 }
             }
         }
 
-
-        private byte[] getInodeAsBytes(final long inodeId) {
-            // Binary search over sorted node id array
-            int l = 0;
-            int r = inodes.length - 1;
-            while (l <= r) {
-                int mid = (l + r) >>> 1;
-                long currentInodeId = inodesIdxToIdCache[mid];
-
-                if (currentInodeId < inodeId) {
-                    l = mid + 1;
-                } else if (currentInodeId > inodeId) {
-                    r = mid - 1;
-                } else {
-                    return inodes[mid];
-                }
+        private INode parseInodeAtIndex(int idx) throws InvalidProtocolBufferException {
+            long packed = packedPositions[idx];
+            int slabIdx = (int) (packed >>> (OFFSET_BITS + LENGTH_BITS));
+            int offset = (int) ((packed >>> LENGTH_BITS) & OFFSET_MASK);
+            int len = (int) (packed & LENGTH_MASK);
+            byte[] slab = slabs[slabIdx];
+            if (len == OVERSIZED_LENGTH_SENTINEL) {
+                len = slab.length;
             }
-            throw new IllegalArgumentException("Can not find inode by id " + inodeId);
+            return INODE_PARSER.parseFrom(slab, offset, len);
+        }
+
+        private INode parseInodeById(final long inodeId) throws InvalidProtocolBufferException {
+            int idx = Arrays.binarySearch(inodeIds, inodeId);
+            if (idx < 0) {
+                throw new IllegalArgumentException("Can not find inode by id " + inodeId);
+            }
+            return parseInodeAtIndex(idx);
         }
 
         @Override
         public INode getInode(long inodeId) throws IOException {
-            if (INodeId.ROOT_INODE_ID == inodeId) {
+            if (INodeId.ROOT_INODE_ID == inodeId && rootInode != null) {
                 return rootInode;
             }
-            return INODE_PARSER.parseFrom(getInodeAsBytes(inodeId));
+            return parseInodeById(inodeId);
         }
 
         @Override
         public int getSize() {
-            return inodes.length;
+            return inodeIds.length;
         }
 
-        private static long extractNodeId(byte[] buf) {
+        int getSlabCount() {
+            return slabs.length;
+        }
+
+        private static long extractNodeId(byte[] buf, int offset) {
             // Pretty much of a hack, as Protobuf 2.5 does not partial parsing
             // In a micro benchmark, it is several times(!) faster than
             // FsImageProto.INodeSection.INode.parseFrom(o2).getId()
@@ -231,7 +332,7 @@ public class FsImageLoader {
 
             // Even more optimized, no direct object creation such as CodedInputStream:
             // Extracted from CodedInputStream.readRawVarint64()
-            int bufferPos = 3; /* tag + enum + tag */
+            int bufferPos = offset + 3; /* tag + enum + tag */
             int shift = 0;
             long result = 0;
             while (shift < 64) {
@@ -242,8 +343,8 @@ public class FsImageLoader {
                 }
                 shift += 7;
             }
-            throw new IllegalArgumentException("Malformed Varint at pos 3 : ["
-                    + buf[3] + "," + buf[4] + "," + buf[5] + "," + buf[6] + "]");
+            throw new IllegalArgumentException("Malformed Varint at pos " + (offset + 3) + " : ["
+                    + buf[offset + 3] + "," + buf[offset + 4] + "," + buf[offset + 5] + "," + buf[offset + 6] + "]");
         }
     }
 
@@ -391,14 +492,14 @@ public class FsImageLoader {
     }
 
     public static class Builder {
-        private LoadingStrategy loadingStrategy = PrimitiveArrayINodesRepository.Builder::new;
+        private LoadingStrategy loadingStrategy = ContiguousINodesRepository.Builder::new;
 
         interface LoadingStrategy {
             INodesRepositoryBuilder createInodeRepositoryBuilder();
         }
 
         public Builder parallel() {
-            this.loadingStrategy = PrimitiveArrayINodesRepository.ParallelBuilder::new;
+            this.loadingStrategy = ContiguousINodesRepository.ParallelBuilder::new;
             return this;
         }
 
